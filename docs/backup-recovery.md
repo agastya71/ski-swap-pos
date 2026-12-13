@@ -4,7 +4,8 @@ Routine for backing up the Ski Swap POS SQLite databases (every database in
 `backend/` — `registry.db`, legacy `swap.db`, and the per-event databases in
 `backend/events/`), and the exact procedure to recover from a backup. Set up
 on the event machine (2026-09-02, branch `feat/db-backup-routine`); extended
-2026-10-16 to cover the registry-mode layout (multi-database, per-stem naming).
+2026-10-16 to cover the registry-mode layout (multi-database, per-stem naming);
+extended 2026-12-13 with the Google shared drive offsite sync (§2).
 
 ---
 
@@ -48,34 +49,166 @@ interpreter as cron (`/usr/bin/python3`); the backend venv is **not** required.
 
 ## 2. Where backups should be stored (strategy)
 
-Three tiers; the first is implemented, the second is the recommended follow-up:
+Three tiers; the first is implemented, the second's procedure is defined in
+§2.1 pending execution on the primary machine, the third is manual:
 
 1. **Local disk — `~/skiswap-backups/` (implemented).** Protects against DB
    corruption, a bad migration, a mistaken delete, or a failed `alembic`
    upgrade. Does **not** protect against disk or machine loss — backups on the
    same disk die with the disk.
-2. **Offsite copy (recommended next step).** Sync `~/skiswap-backups/` to cloud
-   object storage with `rclone` (not yet installed):
+2. **Offsite copy — Google shared drive via rclone (procedure defined 2026-12-13).**
+   `~/skiswap-backups/` is synced to the NPO's Google shared drive with `rclone`,
+   ~30 minutes after each local backup. The remote is named `gdrive` and its
+   root is the shared drive itself (configured via the "Shared Drive" prompt,
+   not `--drive-shared-with-me`). File layout on the drive mirrors local:
+   `gdrive:skiswap-backups/<stem>-YYYYmmdd-HHMMSS.db`. Setup and operating
+   steps are in §2.1; the short version of the cron line (primary machine,
+   `$HOME` = `/home/ramdev-wudali`):
 
-   ```bash
-   sudo apt install rclone
-   rclone config                       # create a remote, e.g. name "backup"
-   # then add to crontab, right after the backup line:
-   # 30 0 * * * rclone copy /home/ramdev-wudali/skiswap-backups backup:skiswap-backups --max-age 30d --quiet
+   ```cron
+   # 30 min after each 6-hourly local backup; rclone copy never deletes remote
+   # files, so the Drive keeps everything ever copied (a deeper history than the
+   # 30-day local prune) while remote growth stays ~2–3 GB/yr at current sizes.
+   30 0,6,12,18 * * *  flock -n /tmp/skiswap-gdrive.lock rclone copy \
+       $HOME/skiswap-backups gdrive:skiswap-backups \
+       --quiet >> $HOME/skiswap-backups/backup-gdrive.log 2>&1
    ```
 
-   Suggested remotes, in order of fit:
-   - **Google Drive** — free 15 GB (the DB is ~125 KB, so decades of headroom);
-     `rclone config` walk-through covers the OAuth.
-   - **Backblaze B2** — ~$6/TB-month, S3-compatible, no surprise egress fees at
-     this scale.
-   - **AWS S3 / GCS** — sensible if the NPO already holds cloud credits (the
-     hosting-options spec §5 lists Google Cloud for Nonprofits / AWS
-     promotional credits as likely sources).
+   Remote retention is therefore "everything until manually trimmed"; cap it
+   with a monthly/quarterly `rclone delete gdrive:skiswap-backups --min-age 365d -q`
+   if the drive's quota ever starts to matter. If the shared drive becomes
+   unavailable, the alternates in order of fit were **Backblaze B2**
+   (~$6/TB-month, S3-compatible) and **AWS S3 / GCS** (sensible if the NPO
+   already holds cloud credits — the hosting-options spec §5 lists Google
+   Cloud for Nonprofits / AWS promotional credits as likely sources).
 
    For encrypted/deduplicated versioning instead of plain copies, `restic`
    against a B2/S3 backend is the heavier-duty alternative — overkill at this
    data size, but the right call if other project data joins the pool.
+
+### 2.1 Step-by-step: rclone → Google shared drive
+
+Run these on the primary DB machine (`ramdev-wudali@192.168.4.136`) — that is
+where `~/skiswap-backups/` lives and where the cron job must run. Paths are
+written `$HOME`-relative so the steps also work on any other machine/username.
+
+Prerequisites:
+
+- A Google account that is a **member of the shared drive** with Contributor
+  access or better (Content manager recommended). Personal Gmail accounts can
+  join an existing shared drive but cannot create one; if the Workspace org
+  blocks external members, have an org member set this up.
+- A second device with a browser for the OAuth step (primary may be headless).
+- sudo for the installer, or the no-sudo fallback in step 1.
+
+1. **Install rclone**:
+
+   ```bash
+   curl https://rclone.org/install.sh | sudo bash
+   rclone version                # expect v1.60+ (any modern build supports shared drives)
+   ```
+
+   No-sudo fallback: grab the amd64 zip from https://downloads.rclone.org,
+   unzip the `rclone` binary into `~/.local/bin` (ensure it is on PATH).
+
+2. **Create the remote** — `rclone config`, then answer as follows:
+
+   ```
+   n                                     # new remote
+   name> gdrive
+   Storage> drive
+   client_id>            (blank)
+   client_secret>        (blank)
+   scope> drive          # REQUIRED: the narrower drive.file scope cannot
+                         # reach shared drives
+   root_folder_id>       (blank)
+   service_account_file> (blank)
+   Use web browser to automatically authenticate? n   # headless-safe
+   # rclone prints a URL — open it on ANY other computer, sign in with the
+   # Google account that is a member of the shared drive, click Allow, and
+   # paste the verification code back into the terminal.
+   Configure this as a Shared Drive (Team Drive)? y   # then pick the shared
+                                                      # drive from the list
+   Keep this "gdrive" remote? y
+   q                                     # quit config
+   ```
+
+   The OAuth token is stored in `~/.config/rclone/rclone.conf` (0600). The
+   `drive` scope grants that account's full Drive access to rclone — keep the
+   file on the primary machine only, never ship it around or into backups.
+
+3. **Smoke test**:
+
+   ```bash
+   rclone lsf gdrive: --max-depth 1     # should list the shared drive's folders
+   echo rclone-test > /tmp/rc-test
+   rclone copy /tmp/rc-test gdrive:skiswap-backups/
+   rclone lsf gdrive:skiswap-backups/   # should show rclone-test
+   rclone delete gdrive:skiswap-backups/rc-test
+   ```
+
+4. **First manual sync + parity check**:
+
+   ```bash
+   rclone copy ~/skiswap-backups gdrive:skiswap-backups
+   ls ~/skiswap-backups/*.db | wc -l                 # local count
+   rclone lsf gdrive:skiswap-backups | wc -l         # must match (plus log files
+                                                     # excluded — see note)
+   ```
+
+   Tip: the local directory also holds `backup.log`; copy only `.db` files if
+   you want the Drive to hold exactly the databases (see cron line below,
+   which uses the default of copying everything — delete the log from the
+   Drive once with `rclone delete gdrive:skiswap-backups/backup-gdrive.log`
+   if you prefer, or add `--exclude "*.log"` to the cron command).
+
+5. **Install the cron job** — `crontab -l` shows the existing
+   `0 */6 * * * ... backup_db.py` line; add a sibling 30 minutes after each:
+
+   ```cron
+   30 0,6,12,18 * * *  flock -n /tmp/skiswap-gdrive.lock rclone copy \
+       $HOME/skiswap-backups gdrive:skiswap-backups \
+       --quiet >> $HOME/skiswap-backups/backup-gdrive.log 2>&1
+   ```
+
+   (cron runs the job with `$HOME` set from the crontab owner's passwd entry,
+   so `$HOME` expands correctly; substitute the absolute
+   `/home/ramdev-wudali/skiswap-backups` if your cron vendor has issues.)
+
+6. **Verify**:
+
+   ```bash
+   # force an off-schedule run by hand once
+   rclone copy ~/skiswap-backups gdrive:skiswap-backups; echo $?
+   tail -5 ~/skiswap-backups/backup-gdrive.log
+   ```
+
+   Then do a **restore-drill from the Drive** (end-to-end proof):
+
+   ```bash
+   NEWEST=$(rclone lsf gdrive:skiswap-backups --files-only | grep '^registry-' | sort | tail -1)
+   mkdir -p /tmp/restore-check && rclone copy "gdrive:skiswap-backups/$NEWEST" /tmp/restore-check
+   python3 - <<EOF
+   import sqlite3
+   print(sqlite3.connect("file:/tmp/restore-check/$NEWEST?mode=ro", uri=True).execute("PRAGMA integrity_check").fetchone())
+   EOF
+   ```
+
+   `('ok',)` proves the file survived the round trip intact.
+
+7. **Operating notes**:
+
+   - Token problems later: `rclone config reconnect gdrive:` (re-run happens
+     after password changes or admin revocations).
+   - Machine loss: `rclone.conf` is per-device — on a replacement machine,
+     redo steps 1–2 (the data is safe on the Drive); restore-procedure steps
+     are §3.6. Recovery from the Drive uses §3 as-is once the file is copied
+     down (`rclone copy gdrive:skiswap-backups/<file> ~/skiswap-backups/`).
+   - Shared drive trash: deleted backups land in the shared drive's trash and
+     Workspace admins can restore them — an accidental local `rm` plus a
+     sync is still recoverable via `rclone deletetrasher`… (or ask the admin)
+     — but don't rely on it; the retention trim in §2 is the only deletion
+     path the routine takes.
 3. **Air-gapped final copy (event-day belt-and-braces).** After the event,
    copy the last backup to a USB stick alongside the exported reports. Cheap
    insurance; already half-covered by the manual `POST /admin/backup` ZIP
@@ -179,8 +312,11 @@ is unaffected. If it *is* carried over, keep it out of any backup you share.
 ## 4. Where this is documented / operated
 
 - Script: `scripts/backup_db.py` (self-documenting `--help`)
-- Cron: `crontab -l` → `0 */6 * * * ...` line (added 2026-09-02)
-- Log: `~/skiswap-backups/backup.log`
+- Cron: `crontab -l` → `0 */6 * * * ...` line (added 2026-09-02) plus the
+  `30 0,6,12,18` offsite `rclone copy` line (§2, added 2026-12-13)
+- Log: `~/skiswap-backups/backup.log` (local backups) and
+  `~/skiswap-backups/backup-gdrive.log` (offsite sync); remote root is the
+  shared drive configured in `rclone` remote `gdrive`
 - Runbook: see §1 "Architecture" for the surrounding topology; this file is the
   authority for backups/recovery.
 - Related: `POST /admin/backup` (manual ZIP of the DB, §6 of the runbook) —
