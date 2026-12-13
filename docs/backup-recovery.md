@@ -60,7 +60,10 @@ Three tiers; the first is implemented, the second's procedure is defined in
    `~/skiswap-backups/` is synced to the NPO's Google shared drive with `rclone`,
    ~30 minutes after each local backup. The remote is named `gdrive` and its
    root is the shared drive itself (configured via the "Shared Drive" prompt,
-   not `--drive-shared-with-me`). File layout on the drive mirrors local:
+   not `--drive-shared-with-me`). The remote uses **our own Google OAuth
+   client_id**, not rclone's shared one — Google will heavily rate-limit the
+   shared client_id from 2027-04-01 (announced 2026-11-26), which would break
+   a scheduled cron backup; see §2.1 steps 2–3. File layout on the drive mirrors local:
    `gdrive:skiswap-backups/<stem>-YYYYmmdd-HHMMSS.db`. Setup and operating
    steps are in §2.1; the short version of the cron line (primary machine,
    `$HOME` = `/home/ramdev-wudali`):
@@ -111,22 +114,68 @@ Prerequisites:
    No-sudo fallback: grab the amd64 zip from https://downloads.rclone.org,
    unzip the `rclone` binary into `~/.local/bin` (ensure it is on PATH).
 
-2. **Create the remote** — `rclone config`, then answer as follows:
+2. **Create your own Google OAuth client_id (one-time, ~15 min).** rclone's
+   built-in (shared) `client_id` is over Google's shared quota and will be
+   heavily rate-limited from 2027-04-01 — do not leave `client_id` blank. Any
+   Google account can register the project once; it does not need to be the
+   backup-drive account. In https://console.cloud.google.com:
+
+   a. Project picker (top-left) → **New project** → name it (e.g.
+      `skiswap-rclone`) → Create; make sure it is the selected project.
+   b. Search **Google Drive API** → open it → **Enable**.
+   c. Left panel **Credentials** (not "Create credentials") →
+      **Configure consent screen** → Get started: App name `skiswap-rclone`,
+      your email as user-support email, Audience **External**, contact email,
+      agree, Create. (Choose **Internal** instead only if the account belongs
+      to the Workspace org and usage stays inside it.)
+   d. Left panel **Data Access** → Add or remove scopes → "Manually add
+      scopes" → paste, then Add to table → Save:
+
+      ```text
+      https://www.googleapis.com/auth/docs
+      https://www.googleapis.com/auth/drive
+      https://www.googleapis.com/auth/drive.metadata.readonly
+      ```
+
+   e. Left panel **Audience** → Test users → **Add users** → add the Google
+      account(s) that will run the auth flow (the one driving rclone)
+      → Save.
+   f. Left panel **Clients** → create client → Application type
+      **Desktop app** → default name → Create. **Copy the Client ID and
+      Client secret now** — the secret is not shown again after the dialog
+      closes.
+   g. **Publish the app** (Audience → Publish app) rather than leaving it in
+      Testing: Testing-mode grants expire after ~7 days and a scheduled cron
+      backup would then fail until someone re-authorises. For a personal/<100
+      user app no Google verification is required — expect one "unverified
+      app" warning screen during the first sign-in (Advanced → "Go to
+      (app name) (unsafe)" → Allow). If Publish is greyed out, complete the
+      Branding page first (home page + privacy-policy URL — a free GitHub
+      Pages site is acceptable, per rclone's guide).
+
+   A Desktop app type is mandatory: any other type fails rclone's OAuth with
+   `redirect_uri_mismatch`.
+
+3. **Create the remote** — `rclone config`, answer as follows:
 
    ```
    n                                     # new remote
    name> gdrive
    Storage> drive
-   client_id>            (blank)
-   client_secret>        (blank)
+   client_id> <client ID from step 2.f>  # own client REQUIRED — shared one
+                                         # is rate-limited from 2027-04-01;
+                                         # leaving it blank also ignores config
+                                         # wizard defaults past this line
+   client_secret> <client secret from step 2.f>
    scope> drive          # REQUIRED: the narrower drive.file scope cannot
                          # reach shared drives
    root_folder_id>       (blank)
    service_account_file> (blank)
    Use web browser to automatically authenticate? n   # headless-safe
    # rclone prints a URL — open it on ANY other computer, sign in with the
-   # Google account that is a member of the shared drive, click Allow, and
-   # paste the verification code back into the terminal.
+   # Google account that is a member of the shared drive, click through the
+   # unverified-app warning (Accept), and paste the verification code back
+   # into the terminal.
    Configure this as a Shared Drive (Team Drive)? y   # then pick the shared
                                                       # drive from the list
    Keep this "gdrive" remote? y
@@ -136,8 +185,16 @@ Prerequisites:
    The OAuth token is stored in `~/.config/rclone/rclone.conf` (0600). The
    `drive` scope grants that account's full Drive access to rclone — keep the
    file on the primary machine only, never ship it around or into backups.
+   Already configured with a blank client_id? Fix in place and **re-authorise
+   (the token does not carry over)**:
 
-3. **Smoke test**:
+   ```bash
+   rclone config update gdrive client_id <CLIENT_ID> client_secret <SECRET>
+   rclone config reconnect gdrive:    # answer Y when asked to replace token
+   rclone lsf gdrive:                 # confirm it works again
+   ```
+
+4. **Smoke test**:
 
    ```bash
    rclone lsf gdrive: --max-depth 1     # should list the shared drive's folders
@@ -147,7 +204,7 @@ Prerequisites:
    rclone delete gdrive:skiswap-backups/rc-test
    ```
 
-4. **First manual sync + parity check**:
+5. **First manual sync + parity check**:
 
    ```bash
    rclone copy ~/skiswap-backups gdrive:skiswap-backups
@@ -162,7 +219,7 @@ Prerequisites:
    Drive once with `rclone delete gdrive:skiswap-backups/backup-gdrive.log`
    if you prefer, or add `--exclude "*.log"` to the cron command).
 
-5. **Install the cron job** — `crontab -l` shows the existing
+6. **Install the cron job** — `crontab -l` shows the existing
    `0 */6 * * * ... backup_db.py` line; add a sibling 30 minutes after each:
 
    ```cron
@@ -175,7 +232,7 @@ Prerequisites:
    so `$HOME` expands correctly; substitute the absolute
    `/home/ramdev-wudali/skiswap-backups` if your cron vendor has issues.)
 
-6. **Verify**:
+7. **Verify**:
 
    ```bash
    # force an off-schedule run by hand once
@@ -196,10 +253,15 @@ Prerequisites:
 
    `('ok',)` proves the file survived the round trip intact.
 
-7. **Operating notes**:
+8. **Operating notes**:
 
    - Token problems later: `rclone config reconnect gdrive:` (re-run happens
-     after password changes or admin revocations).
+     after password changes or admin revocations; also re-run after adding or
+     changing the client_id — see step 3).
+   - Rate-limit symptoms: frequent `403 userRateLimitExceeded` in
+     `backup-gdrive.log` means the remote is sharing a heavily-limited
+     client_id — confirm `rclone config show gdrive: | grep client_id` is
+     our own ID from step 2, not blank.
    - Machine loss: `rclone.conf` is per-device — on a replacement machine,
      redo steps 1–2 (the data is safe on the Drive); restore-procedure steps
      are §3.6. Recovery from the Drive uses §3 as-is once the file is copied
